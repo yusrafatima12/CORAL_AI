@@ -10,20 +10,29 @@
 
     <worldbody>
 
-        <light pos="0 0 6" dir="0 0 -1" directional="true"/>
+        <light pos="0 0 12" dir="0 0 -1" directional="true"/>
 
         <!-- Seabed -->
         <geom name="seabed" type="plane" size="8 8 0.1" rgba="0.35 0.45 0.5 1"/>
 
-        <!-- Obstacles (rocks) -->
-        <geom name="rock1" type="box" pos="1.5 1.0 0.8" size="0.3 0.3 0.8" rgba="0.8 0.1 0.1 1"/>
-        <geom name="rock2" type="box" pos="3.0 2.5 0.8" size="0.35 0.35 0.8" rgba="0.8 0.1 0.1 1"/>
-        <geom name="rock3" type="box" pos="2.5 0.0 0.8" size="0.3 0.4 0.8" rgba="0.8 0.1 0.1 1"/>
-        <geom name="rock4" type="box" pos="4.5 3.5 0.8" size="0.4 0.3 0.8" rgba="0.8 0.1 0.1 1"/>
-        <geom name="rock5" type="box" pos="1.0 3.0 0.8" size="0.3 0.3 0.8" rgba="0.8 0.1 0.1 1"/>
+        <!-- Ocean layers (1 m in simulation = 1000 m of ocean depth) -->
+        <geom name="layer1" type="box" pos="0 0 9.875" size="8 8 0.025" rgba="0.70 0.90 1.00 0.15" contype="0" conaffinity="0" group="2"/>
+        <geom name="layer2" type="box" pos="0 0 9.775" size="8 8 0.075" rgba="0.50 0.78 0.98 0.15" contype="0" conaffinity="0" group="2"/>
+        <geom name="layer3" type="box" pos="0 0 9.3"   size="8 8 0.4"   rgba="0.30 0.60 0.90 0.15" contype="0" conaffinity="0" group="2"/>
+        <geom name="layer4" type="box" pos="0 0 7.4"   size="8 8 1.5"   rgba="0.15 0.38 0.75 0.15" contype="0" conaffinity="0" group="2"/>
+        <geom name="layer5" type="box" pos="0 0 4.9"   size="8 8 1.0"   rgba="0.09 0.24 0.58 0.15" contype="0" conaffinity="0" group="2"/>
+        <geom name="layer6" type="box" pos="0 0 2.4"   size="8 8 1.5"   rgba="0.05 0.13 0.42 0.15" contype="0" conaffinity="0" group="2"/>
+        <geom name="layer7" type="box" pos="0 0 0.45"  size="8 8 0.45"  rgba="0.02 0.05 0.25 0.20" contype="0" conaffinity="0" group="2"/>
+
+        <!-- Obstacles (small dots) -->
+        <geom name="rock1" type="sphere" pos="1.5 1.0 0.8" size="0.15" rgba="0.9 0.1 0.1 1"/>
+        <geom name="rock2" type="sphere" pos="3.0 2.5 0.8" size="0.15" rgba="0.9 0.1 0.1 1"/>
+        <geom name="rock3" type="sphere" pos="2.5 0.0 0.8" size="0.15" rgba="0.9 0.1 0.1 1"/>
+        <geom name="rock4" type="sphere" pos="4.5 3.5 0.8" size="0.15" rgba="0.9 0.1 0.1 1"/>
+        <geom name="rock5" type="sphere" pos="1.0 3.0 0.8" size="0.15" rgba="0.9 0.1 0.1 1"/>
 
         <!-- Our AUV -->
-        <body name="auv" pos="0 0 1">
+        <body name="auv" pos="0 0 9.88">
             <joint name="auv_free" type="free" damping="0.3"/>
             <geom name="auv_body" type="ellipsoid" size="0.45 0.14 0.14" mass="5" rgba="0.1 0.4 0.9 1"/>
             <geom name="front_camera" type="sphere" pos="0.43 0 0" size="0.07" mass="0" rgba="0.05 0.05 0.05 1"/>

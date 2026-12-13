@@ -1,104 +1,154 @@
+import sys
 import time
 import numpy as np
 import mujoco
 import mujoco.viewer
+import matplotlib
+HEADLESS = "--headless" in sys.argv          # sirf testing ke liye
+if HEADLESS:
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from ocean_layers import ocean_state, LAYERS
 
+# ---------------------------------
 # 1. World load karo
+# ---------------------------------
 model = mujoco.MjModel.from_xml_path("simulation/underwater_world.xml")
 data = mujoco.MjData(model)
 auv_id = model.body("auv").id
 rock_ids = [model.geom(f"rock{i}").id for i in range(1, 6)]
 
+# ---------------------------------
 # 2. Physics
+# ---------------------------------
 mass = model.body_mass[auv_id]
 buoyancy_force = mass * 9.81
-drag_coefficient = 8.0
+base_drag = 8.0
 
-# 3. Jagahein
-home = np.array([0.0, 0.0, 1.0])
-goal = np.array([6.0, 4.5, 0.6])      # goal ab door hai
+SURFACE_Z = 9.9          # simulation mein 1 m = ocean ke 1000 m
 
-# 4. Controller
-kp = 15.0
-kd = 17.0
-max_force = 15.0
+def depth_of(z):
+    return max(0.0, (SURFACE_Z - z) * 1000.0)
 
-# 5. Battery
+# ---------------------------------
+# 3. Mission ki jagahein
+# ---------------------------------
+home = np.array([0.0, 0.0, 9.88])     # surface par shuru
+dive = np.array([0.0, 0.0, 0.8])     # neeche kaam karne ki depth
+goal = np.array([6.0, 4.5, 0.8])     # goal (neeche, obstacles ke saath)
+RATE = 0.6                           # upar neeche jane ki raftaar (m/s)
+
+# ---------------------------------
+# 4. Controller, battery, sonar
+# ---------------------------------
+kp, kd, max_force = 15.0, 17.0, 15.0
 battery_pct = 100.0
 low_battery_limit = 30.0
-returning = False
 
-# 6. Sonar settings
-sonar_range = 2.0        # 2 meter tak dekhta hai
-influence = 1.6          # is faasle se obstacle dhakka dena shuru karta hai
-rep_gain = 3.0           # dhakke ki taqat
-swirl_gain = 8.0         # side se nikalne ki taqat
-ray_angles = np.radians(np.arange(0, 360, 15))   # 24 rays, 360 degree
+sonar_range = 2.0
+influence = 1.8
+rep_gain, swirl_gain = 4.0, 8.0
+ray_angles = np.radians(np.arange(0, 360, 5))        # 72 rays
+GEOMGROUP = np.array([1, 1, 0, 0, 0, 0], dtype=np.uint8)   # layers ko sonar nahi dekhta
 
-swirl_dir = 0.0          # 0 = abhi koi side nahi chuni
-warned = False
-
-# 7. Mission state
-phase = 0                # 0 = goal ki taraf, 1 = home ki taraf
-mission_done = False
-
-# 8. Graph data
-times, z_values, battery_values = [], [], []
-xs, ys = [], []
-
+DELAY = 0.004            # simulation dheema chalane ke liye (zyada tez lage to barhao)
 
 def sonar_scan(pos):
-    """24 rays bhejo, har ray ka faasla aur direction wapas do."""
     dists, dirs = [], []
     for a in ray_angles:
         d = np.array([np.cos(a), np.sin(a), 0.0])
-        geomid = np.zeros(1, dtype=np.int32)
-        r = mujoco.mj_ray(model, data, pos.copy(), d, None, 1, auv_id, geomid)
+        gid = np.zeros(1, dtype=np.int32)
+        r = mujoco.mj_ray(model, data, pos.copy(), d, GEOMGROUP, 1, auv_id, gid)
         dists.append(sonar_range if (r < 0 or r > sonar_range) else r)
         dirs.append(d)
     return np.array(dists), dirs
 
+# ---------------------------------
+# 5. Mission state
+# ---------------------------------
+# phase 0 = neeche jao, 1 = goal ki taraf, 2 = wapas, 3 = surface par jao, 4 = khatam
+phase = 0
+returning = False
+target_z = home[2]
+swirl_dir = 0.0
+warned = False
+last_layer = None
+dt = model.opt.timestep
+
+times, depths, batts, xs, ys = [], [], [], [], []
 
 print("Mission start")
 
-with mujoco.viewer.launch_passive(model, data) as viewer:
-
-    # 10 second ruko, camera set karo
-    wait_start = time.time()
+viewer = None
+if not HEADLESS:
+    viewer = mujoco.viewer.launch_passive(model, data)
+    wait_start = time.time()                  # 10 second ruko, camera set karo
     while time.time() - wait_start < 10:
         viewer.sync()
         time.sleep(0.05)
 
-    step = 0
-    while viewer.is_running():
-        position = data.qpos[:3].copy()
-        velocity = data.qvel[:3].copy()
+step = 0
+while (viewer is None or viewer.is_running()) and step < 60000:
+    pos = data.qpos[:3].copy()
+    vel = data.qvel[:3].copy()
+    depth = depth_of(pos[2])
+    st = ocean_state(depth)                   # is depth par paani ki halat
 
-        # Abhi ka target
-        if phase == 0 and not returning:
-            target = goal
-        else:
-            target = home
-        error = target - position
-        to_target = error / (np.linalg.norm(error) + 1e-6)
+    # Layer badli? Message dikhao
+    if st["layer"] != last_layer:
+        print(f"[{data.time:5.1f}s] Entering {st['layer']} | depth {depth:.0f} m")
+        last_layer = st["layer"]
 
-        # --- SONAR ---
-        dists, dirs = sonar_scan(position)
+    # Battery kam? Wapsi shuru
+    if returning:
+        if phase == 0:
+            phase = 3
+            target_z = pos[2]
+        elif phase == 1:
+            phase = 2
 
-        repulsion = np.zeros(3)
+    # --- Mission ke phases ---
+    if phase == 0:
+        target_z = max(dive[2], target_z - RATE * dt)
+        target = np.array([0.0, 0.0, target_z])
+        if abs(pos[2] - dive[2]) < 0.15 and target_z <= dive[2] + 1e-6:
+            phase = 1
+            print("Reached working depth, heading to goal...")
+    if phase == 1:
+        target = goal
+        if np.linalg.norm(goal - pos) < 0.2:
+            phase = 2
+            print("Goal reached! Returning...")
+    if phase == 2:
+        target = dive.copy()
+        target_z = dive[2]
+        if np.linalg.norm(dive - pos) < 0.2:
+            phase = 3
+            print("Back at home point, ascending...")
+    if phase == 3:
+        target_z = min(home[2], target_z + RATE * dt)
+        target = np.array([0.0, 0.0, target_z])
+        if abs(pos[2] - home[2]) < 0.02 and target_z >= home[2] - 1e-6:
+            phase = 4
+            print("Mission complete: robot is back at the surface")
+            break
+
+    err = target - pos
+    to_target = err / (np.linalg.norm(err) + 1e-6)
+
+    # --- SONAR (sirf jab side mein chal rahe hon) ---
+    dists, dirs = sonar_scan(pos)
+    repulsion = np.zeros(3)
+    if phase in (1, 2):
         blocked = False
         for d, dist in zip(dirs, dists):
             if dist < influence:
-                # Obstacle jitna qareeb, dhakka utna zyada
                 repulsion += -d * rep_gain * (1.0 / max(dist, 0.15) - 1.0 / influence)
                 if np.dot(d, to_target) > 0.7:
-                    blocked = True   # obstacle seedhe raste mein hai
-
+                    blocked = True
         if blocked:
             side = np.array([-to_target[1], to_target[0], 0.0])
             if swirl_dir == 0.0:
-                # Wo side chuno jahan zyada khali jagah hai
                 left = sum(x for d, x in zip(dirs, dists) if np.dot(d, side) > 0.5)
                 right = sum(x for d, x in zip(dirs, dists) if np.dot(d, side) < -0.5)
                 swirl_dir = 1.0 if left >= right else -1.0
@@ -110,81 +160,90 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
             swirl_dir = 0.0
             warned = False
 
-        # --- CONTROLLER ---
-        control = np.clip(kp * error - kd * velocity, -max_force, max_force)
-        control[:2] = np.clip(control[:2], -6, 6)   # taake dhakka jeet sake
-        force = control + repulsion
-        force[2] = control[2]                        # upar neeche sirf controller
-        force = np.clip(force, -max_force, max_force)
+    # --- CONTROLLER ---
+    control = np.clip(kp * err - kd * vel, -max_force, max_force)
+    control[:2] = np.clip(control[:2], -6, 6)
+    force = control + repulsion
+    force[2] = control[2]
+    force = np.clip(force, -max_force, max_force)
 
-        # Forces lagao
-        drag = -drag_coefficient * velocity
-        data.xfrc_applied[auv_id, :] = 0
-        data.xfrc_applied[auv_id, :3] = drag + force
-        data.xfrc_applied[auv_id, 2] += buoyancy_force
+    # --- Layer ka asar: drag aur current ---
+    drag_coeff = base_drag * st["density"] / 1025.0
+    current = st["current"] * np.array([np.cos(0.3 * data.time),
+                                        np.sin(0.3 * data.time), 0.0])
 
-        mujoco.mj_step(model, data)
+    data.xfrc_applied[auv_id, :] = 0
+    data.xfrc_applied[auv_id, :3] = -drag_coeff * vel + force + current
+    data.xfrc_applied[auv_id, 2] += buoyancy_force
+    mujoco.mj_step(model, data)
 
-        # Battery
-        battery_pct -= 0.002 + 0.0005 * np.linalg.norm(force)
-        if battery_pct < low_battery_limit and not returning:
-            print("LOW BATTERY! Returning home...")
-            returning = True
+    # --- Battery: pressure zyada = kharch zyada ---
+    battery_pct -= (0.002 + 0.0005 * np.linalg.norm(force)) * (1.0 + 0.5 * st["pressure_mpa"] / 90.0)
+    if battery_pct < low_battery_limit and not returning:
+        print("LOW BATTERY! Returning home...")
+        returning = True
 
-        # Graph data
-        times.append(data.time)
-        z_values.append(position[2])
-        battery_values.append(battery_pct)
-        xs.append(position[0])
-        ys.append(position[1])
+    # Graph data
+    times.append(data.time)
+    depths.append(depth)
+    batts.append(battery_pct)
+    xs.append(pos[0])
+    ys.append(pos[1])
 
-        # Goal par pohanche?
-        if phase == 0 and not returning and np.linalg.norm(goal - position) < 0.2:
-            print("Goal reached! Going back home...")
-            phase = 1
+    step += 1
+    if step % 500 == 0:
+        print(f"  Depth {depth:6.0f} m | {st['pressure_mpa']:5.1f} MPa | "
+              f"{st['temperature']:4.1f} C | Battery {battery_pct:5.1f}%")
 
-        # Home par pohanche?
-        if (phase == 1 or returning) and np.linalg.norm(home - position) < 0.2:
-            if not mission_done:
-                print("Mission complete: robot is back home")
-                mission_done = True
-
-        step += 1
-        if step % 200 == 0:
-            print("Pos:", position.round(2),
-                  "| Battery:", round(battery_pct, 1), "%",
-                  "| Nearest obstacle:", round(dists.min(), 2), "m")
-
+    if viewer is not None:
         viewer.sync()
+        time.sleep(DELAY)
 
-# 9. Graphs
-plt.figure(figsize=(15, 4))
+# Mission khatam: window khuli rakho jab tak aap band na karo
+if viewer is not None:
+    print("Window band karo, phir graphs aayenge.")
+    while viewer.is_running():
+        viewer.sync()
+        time.sleep(0.05)
 
-plt.subplot(1, 3, 1)
-plt.plot(times, z_values)
-plt.xlabel("Time (s)")
-plt.ylabel("Z position (m)")
-plt.title("Depth vs Time")
+# ---------------------------------
+# 6. Graphs
+# ---------------------------------
+colors = ["#e3f2ff", "#cfe8ff", "#9ac4f0", "#5f95d6", "#355fa8", "#24407f", "#1b2f6b"]
+fig, ax = plt.subplots(1, 3, figsize=(17, 5))
 
-plt.subplot(1, 3, 2)
-plt.plot(times, battery_values, color="green")
-plt.xlabel("Time (s)")
-plt.ylabel("Battery (%)")
-plt.title("Battery vs Time")
+# Depth vs Time, layers ke rang ke saath
+for (name, top, bottom, _, _), c in zip(LAYERS, colors):
+    ax[0].axhspan(top, min(bottom, 9900), color=c, alpha=0.6)
+    ax[0].text(times[-1] * 0.98, (top + min(bottom, 9900)) / 2, name,
+               ha="right", va="center", fontsize=6)
+ax[0].plot(times, depths, color="black")
+ax[0].set_ylim(9900, 0)
+ax[0].set_xlabel("Time (s)")
+ax[0].set_ylabel("Depth (m)")
+ax[0].set_title("Depth vs Time (ocean layers)")
 
-plt.subplot(1, 3, 3)
-plt.plot(xs, ys, label="AUV path")
+ax[1].plot(times, batts, color="green")
+ax[1].set_xlabel("Time (s)")
+ax[1].set_ylabel("Battery (%)")
+ax[1].set_title("Battery vs Time")
+
+# Top view
+ax[2].plot(xs, ys, label="AUV path")
 for gid in rock_ids:
     cx, cy = model.geom_pos[gid][:2]
-    sx, sy = model.geom_size[gid][:2]
-    plt.gca().add_patch(plt.Rectangle((cx - sx, cy - sy), 2 * sx, 2 * sy, color="red"))
-plt.scatter([home[0]], [home[1]], c="green", s=80, label="Home")
-plt.scatter([goal[0]], [goal[1]], c="gold", s=80, label="Goal")
-plt.axis("equal")
-plt.legend()
-plt.xlabel("X (m)")
-plt.ylabel("Y (m)")
-plt.title("Top view: path around obstacles")
+    r = model.geom_size[gid][0]
+    ax[2].add_patch(plt.Circle((cx, cy), r, color="red"))
+ax[2].scatter([home[0]], [home[1]], c="green", s=80, label="Home")
+ax[2].scatter([goal[0]], [goal[1]], c="gold", s=80, label="Goal")
+ax[2].set_aspect("equal")
+ax[2].legend()
+ax[2].set_xlabel("X (m)")
+ax[2].set_ylabel("Y (m)")
+ax[2].set_title("Top view: path around obstacles")
 
 plt.tight_layout()
-plt.show()
+plt.savefig("results.png", dpi=150)
+if not HEADLESS:
+    plt.show()
+print("Graph results.png mein save ho gaya.")
